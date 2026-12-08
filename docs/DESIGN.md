@@ -16,6 +16,7 @@
 | `ridge_policy_vault` | SQLite WAL `BEGIN IMMEDIATE` 乐观锁策略发布/回滚与缓存失效广播 | `CLI policy` / `POST /api/policy/publish` | `src/paraglider_ridge_rank/ridge_policy_vault/` | `tests/test_ridge_policy_vault.py` |
 | `glider_rank_journal` | SHA-256 哈希链审计日志记录、完整性校验与原子文件导出 | `POST /api/journal/export` | `src/paraglider_ridge_rank/glider_rank_journal/` | `tests/test_glider_rank_journal.py` |
 | `thermal_rank_eval` | NDCG@k、MRR、列表内多样性与空集/零命中分桶安全评测 | `CLI eval` / `POST /api/eval/metrics` | `src/paraglider_ridge_rank/thermal_rank_eval/` | `tests/test_thermal_rank_eval.py` |
+| `dispatch_orders` | 排单发出与幂等重试、晚到阵风预警修订仲裁即时撤场、原单快照留存、已确认席位锁定下的热气流窗口候补补位与风向碰撞约束重排 | `POST /api/dispatch/orders`、`POST /api/dispatch/warnings`、`POST /api/dispatch/orders/{id}/replenish` | `src/paraglider_ridge_rank/dispatch_orders/`（顶层 `dispatch.py` 门面） | `tests/test_dispatch_orders.py` |
 
 ## 3. 关键边界条件与防错设计
 | 边界场景 | 潜在风险 | 本项目设计策略 | 代码实现 | 验证测试 |
@@ -28,11 +29,17 @@
 | 阵风切变预警时间跨时区及区间端点重叠 | 闭区间误杀恰在预警结束时刻起飞的窗口，或重复计入重叠时段 | 统一换算至 UTC 秒级时间戳，按半开区间 `[start, end)` 判定并合并计算净阻断时长 | `src/paraglider_ridge_rank/shear_win_rerank/service.py` | `tests/test_shear_win_rerank.py::TestShearWinRerank::test_half_open_utc_and_merged_intervals` |
 | 并发策略更新与下游旧缓存复用 | 陈旧版本号覆盖新规则，或换版后精排/切变重排仍命中旧缓存 | `BEGIN IMMEDIATE` 事务内校验 `expected_version` 并在提交/回滚时广播新 `config_hash` 失效下游 | `src/paraglider_ridge_rank/ridge_policy_vault/service.py` | `tests/test_ridge_policy_vault.py::TestRidgePolicyVault::test_optimistic_lock_and_cache_invalidation` |
 | 数据库路径父级被普通文件阻断 | 启动即因 `OSError` 崩溃无法提供降级诊断 | 捕获路径初始化错误并自动切换 `:memory:` WAL 连接，返回显式降级状态码 | `src/paraglider_ridge_rank/ridge_wal_db.py` | `tests/test_end_to_end.py::TestEndToEndPipeline::test_unwritable_db_blocker_falls_back_cleanly` |
+| 排单重试重复派单 | 网络重试/双击导致同一排单请求生成多张派单，状态分叉 | `dispatch_orders.request_id` 唯一约束 + `BEGIN IMMEDIATE` 事务内先查后插，冲突时认回胜者原单与当前状态；pipeline 在跑精排前先做幂等回放 | `src/paraglider_ridge_rank/dispatch_orders/service.py` | `tests/test_dispatch_orders.py::TestDispatchOrderLifecycle::test_issue_creates_order_and_retry_is_idempotent` |
+| 晚到阵风预警覆盖起飞时刻 | 已发出的排单仍保留危险场地；或撤场后原单丢失无法追责 | 预警按半开区间判定覆盖即把席位从当前 `seats` 移入 `withdrawn_seats` 并写 `SITE_WITHDRAWN` 事件；`original_seats` 发出快照不可变，查询接口同时返回当前单/原单/事件 | `src/paraglider_ridge_rank/dispatch_orders/service.py` | `tests/test_dispatch_orders.py::TestDispatchOrderLifecycle::test_late_gust_warning_withdraws_site_but_original_remains_queryable` |
+| 同一预警更正并发/乱序到达 | 旧通报（含解除形态）后处理时覆盖新状态，把已撤场地恢复 | 每 `(order, warning_id)` 维护单调 `revision` 游标，事务内 `revision <= max` 一律抑制并记 `STALE/DUPLICATE` 事件；撤场单向生效，任何路径都不把 `withdrawn` 席位写回当前单 | `src/paraglider_ridge_rank/dispatch_orders/service.py` | `tests/test_dispatch_orders.py::TestWarningRevisionArbitration` |
+| 热流窗口补位打乱已确认安全席位、候补撞风向 | 全量重排移动确认席位；高分候补与锁定确认席位同风向连屏 | 确认席位按槽位网格钉死；仅 `pending/promoted` 与候补参与带打散代价的槽位指派（小规模穷举字典序目标：连屏违规→确认席邻接碰撞→热分排序→改动量）；不可避免碰撞时自动换入无碰撞候补并输出决策明细 | `src/paraglider_ridge_rank/dispatch_orders/service.py` | `tests/test_dispatch_orders.py::TestThermalReplenishment` |
 
 ## 4. 核心一致性与工程不变式
 - **版本单调与配置哈希传播一致性**：每次策略发布或回滚均在 SQLite `BEGIN IMMEDIATE` 事务内递增值版本号并重算 `config_hash`，同步清理 `launch_safety_ranker`、`shear_win_rerank` 与 `glider_rank_journal` 缓存。
 - **配额守恒与批不变性**：经过 `aspect_div_mixer` 分配后，各风向/地形类别实际保留席位之和严格等于目标槽位总数（受限于可供应总数）；`batch=1` 与混合补齐 `batch=8` 对有效起飞场的打分差异严格小于 `1e-9`。
 - **哈希链与原子导出确定性**：每条审计记录满足 `entry_hash = sha256(prev_hash || canonical_payload)`，JSON 导出通过临时文件 `flush + os.fsync + os.replace` 完成。
+- **排单幂等与撤场单向性**：同一 `request_id` 的排单请求无论重试多少次都映射到同一 `order_id` 与同一条 `dispatch_orders` 记录，响应始终反映最新状态；同一 `warning_id` 只接受修订号严格递增的通报，旧通报在事务内被抑制，`withdrawn` 场地在该排单生命周期内不会被任何预警更正或候补补位路径恢复（只能由新排单承接）。
+- **确认席位锁定与补位守恒**：补位重排前后 `confirmed` 席位的 `site_id` 与网格 `slot` 不变；当前活跃席位数在补位后不超过 `target_seats`，且终排相邻同风向连屏数在存在可行指派时为 0（不可行时显式输出碰撞决策而非静默打乱确认席）。
 
 ## 5. 当前范围与运行边界
 - 纯 Python 3.11 标准库离线运行，不依赖第三方数值库、Web 框架或外部气象网络服务。

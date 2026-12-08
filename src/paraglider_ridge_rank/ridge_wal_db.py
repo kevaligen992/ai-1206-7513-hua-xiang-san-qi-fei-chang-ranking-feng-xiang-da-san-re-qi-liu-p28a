@@ -87,6 +87,47 @@ class RidgeWalStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dispatch_orders (
+                    order_id TEXT PRIMARY KEY,
+                    request_id TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL,
+                    config_hash TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    created_utc TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dispatch_events (
+                    seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    created_utc TEXT NOT NULL,
+                    actor TEXT NOT NULL DEFAULT 'dispatcher',
+                    payload_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dispatch_events_order ON dispatch_events(order_id, seq_id)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dispatch_warning_cursors (
+                    order_id TEXT NOT NULL,
+                    warning_id TEXT NOT NULL,
+                    max_revision INTEGER NOT NULL,
+                    latest_payload_json TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL,
+                    PRIMARY KEY (order_id, warning_id)
+                )
+                """
+            )
 
     @contextmanager
     def begin_immediate(self) -> Iterator[sqlite3.Connection]:
@@ -337,6 +378,136 @@ class RidgeWalStore:
                 "entry_hash": str(row["entry_hash"]),
                 "payload": json.loads(str(row["payload_json"])),
                 "created_utc": str(row["created_utc"]),
+            }
+            for row in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # Dispatch order persistence (排单生命周期 / 预警仲裁 / 幂等重试)
+    # ------------------------------------------------------------------
+
+    def _dispatch_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "order_id": str(row["order_id"]),
+            "request_id": str(row["request_id"]),
+            "status": str(row["status"]),
+            "config_hash": str(row["config_hash"]),
+            "payload": json.loads(str(row["payload_json"])),
+            "version": int(row["version"]),
+            "created_utc": str(row["created_utc"]),
+            "updated_utc": str(row["updated_utc"]),
+        }
+
+    def get_dispatch_order(self, order_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM dispatch_orders WHERE order_id = ? LIMIT 1",
+                (order_id,),
+            ).fetchone()
+        return None if row is None else self._dispatch_row_to_dict(row)
+
+    def get_dispatch_order_by_request(self, request_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM dispatch_orders WHERE request_id = ? LIMIT 1",
+                (request_id,),
+            ).fetchone()
+        return None if row is None else self._dispatch_row_to_dict(row)
+
+    def list_dispatch_orders(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM dispatch_orders ORDER BY created_utc ASC, order_id ASC"
+            ).fetchall()
+        return [self._dispatch_row_to_dict(row) for row in rows]
+
+    def insert_dispatch_event(
+        self,
+        order_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+        created_utc: str,
+        actor: str = "dispatcher",
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        if conn is not None:
+            cursor = conn.execute(
+                """
+                INSERT INTO dispatch_events (order_id, event_type, created_utc, actor, payload_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (order_id, event_type, created_utc, actor, payload_json),
+            )
+            return int(cursor.lastrowid)
+        with self.begin_immediate() as txn_conn:
+            return self.insert_dispatch_event(
+                order_id, event_type, payload, created_utc, actor, conn=txn_conn
+            )
+
+    def list_dispatch_events(self, order_id: str, limit: int = 500) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT seq_id, order_id, event_type, created_utc, actor, payload_json
+                FROM dispatch_events
+                WHERE order_id = ?
+                ORDER BY seq_id ASC
+                LIMIT ?
+                """,
+                (order_id, limit),
+            ).fetchall()
+        return [
+            {
+                "seq_id": int(row["seq_id"]),
+                "order_id": str(row["order_id"]),
+                "event_type": str(row["event_type"]),
+                "created_utc": str(row["created_utc"]),
+                "actor": str(row["actor"]),
+                "payload": json.loads(str(row["payload_json"])),
+            }
+            for row in rows
+        ]
+
+    def get_warning_cursor(self, order_id: str, warning_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT order_id, warning_id, max_revision, latest_payload_json, updated_utc
+                FROM dispatch_warning_cursors
+                WHERE order_id = ? AND warning_id = ?
+                LIMIT 1
+                """,
+                (order_id, warning_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "order_id": str(row["order_id"]),
+            "warning_id": str(row["warning_id"]),
+            "max_revision": int(row["max_revision"]),
+            "latest_payload": json.loads(str(row["latest_payload_json"])),
+            "updated_utc": str(row["updated_utc"]),
+        }
+
+    def list_warning_cursors(self, order_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT order_id, warning_id, max_revision, latest_payload_json, updated_utc
+                FROM dispatch_warning_cursors
+                WHERE order_id = ?
+                ORDER BY warning_id ASC
+                """,
+                (order_id,),
+            ).fetchall()
+        return [
+            {
+                "order_id": str(row["order_id"]),
+                "warning_id": str(row["warning_id"]),
+                "max_revision": int(row["max_revision"]),
+                "latest_payload": json.loads(str(row["latest_payload_json"])),
+                "updated_utc": str(row["updated_utc"]),
             }
             for row in rows
         ]

@@ -120,6 +120,55 @@ def _run_eval(pipeline: RidgeDispatchPipeline, args: argparse.Namespace) -> dict
     return pipeline.evaluate_benchmarks(queries=queries)
 
 
+def _load_dispatch_payload(args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "payload_file", None):
+        raw = _load_json(Path(args.payload_file))
+        if not isinstance(raw, dict):
+            raise ValueError("dispatch payload file must contain a JSON object")
+        return raw
+    if getattr(args, "payload_json", None):
+        parsed = json.loads(args.payload_json)
+        if not isinstance(parsed, dict):
+            raise ValueError("dispatch payload JSON must be an object")
+        return parsed
+    return {}
+
+
+def _run_dispatch(pipeline: RidgeDispatchPipeline, args: argparse.Namespace) -> dict[str, Any]:
+    action = args.dispatch_action
+    if action == "issue":
+        payload = _load_dispatch_payload(args)
+        if args.request_id and "request_id" not in payload:
+            payload["request_id"] = args.request_id
+        return pipeline.issue_dispatch_order(payload)
+    if action == "warning":
+        payload = _load_dispatch_payload(args)
+        if args.request_id and "request_id" not in payload:
+            payload["request_id"] = args.request_id
+        return pipeline.ingest_dispatch_warnings(payload)
+    if action == "replenish":
+        payload = _load_dispatch_payload(args)
+        if args.request_id and "request_id" not in payload:
+            payload["request_id"] = args.request_id
+        if args.order_id and "order_id" not in payload:
+            payload["order_id"] = args.order_id
+        return pipeline.replenish_dispatch_order(payload)
+    if action == "confirm":
+        payload = _load_dispatch_payload(args)
+        if args.request_id and "request_id" not in payload:
+            payload["request_id"] = args.request_id
+        return {"order": pipeline.confirm_dispatch_seats(payload)}
+    if action == "show":
+        if args.request_id:
+            return {"order": pipeline.get_dispatch_order(request_id=args.request_id)}
+        if args.order_id:
+            return {"order": pipeline.get_dispatch_order(order_id=args.order_id)}
+        return {"orders": pipeline.list_dispatch_orders()}
+    if action == "list":
+        return {"orders": pipeline.list_dispatch_orders(), "count": len(pipeline.list_dispatch_orders())}
+    raise ValueError(f"unsupported dispatch action: {action}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="paraglider_ridge_rank",
@@ -160,6 +209,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     eval_p = subparsers.add_parser("eval", help="Run offline NDCG@k, MRR, and ILD evaluation")
     eval_p.add_argument("--eval-file", default=None, help="Optional evaluation benchmark JSON file")
+
+    dispatch_p = subparsers.add_parser("dispatch", help="Takeoff dispatch orders, gust warnings, thermal replenish")
+    dispatch_sub = dispatch_p.add_subparsers(dest="dispatch_action", required=True)
+
+    def _add_dispatch_common(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--request-id", default=None, help="Dispatch request idempotency key")
+        sp.add_argument("--order-id", default=None, help="Dispatch order id")
+        sp.add_argument("--json", dest="payload_json", default=None, help="Inline JSON payload")
+        sp.add_argument("--file", dest="payload_file", default=None, help="JSON payload file")
+
+    for action, help_text in (
+        ("issue", "Issue (or idempotently retry) a dispatch order"),
+        ("warning", "Ingest a late gust warning bulletin or batch"),
+        ("replenish", "Backfill vacancies from the waitlist within the thermal window"),
+        ("confirm", "Confirm pending/promoted seats"),
+        ("show", "Show one order (original snapshot + current state + events)"),
+        ("list", "List all dispatch orders"),
+    ):
+        action_p = dispatch_sub.add_parser(action, help=help_text)
+        _add_dispatch_common(action_p)
+
     return parser
 
 
@@ -183,6 +253,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 payload = _run_policy(pipeline, args)
             elif args.command == "eval":
                 payload = _run_eval(pipeline, args)
+            elif args.command == "dispatch":
+                payload = _run_dispatch(pipeline, args)
             else:
                 raise ValueError(f"unknown command: {args.command}")
             print(json.dumps(payload, indent=2, ensure_ascii=False))

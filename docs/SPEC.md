@@ -9,6 +9,7 @@
 - `shear_win_rerank`：仅依赖 `aspect_div_mixer.contracts`。
 - `glider_rank_journal`：仅依赖 `shear_win_rerank.contracts`。
 - `ridge_policy_vault`：依赖 `ridge_wal_db` 及 `launch_safety_ranker.service`、`shear_win_rerank.service`、`glider_rank_journal.service` 的公开缓存失效接口。
+- `dispatch_orders`：依赖 `ridge_wal_db`、`shear_win_rerank.service`（UTC 半开区间解析/合并与热衰减）、`pilot_ctx_prep.service`（方位角桶规整，叶子模块）；不反向依赖 `pipeline`。顶层 `dispatch.py` 为其门面再导出。
 - `thermal_rank_eval`：无上游子包依赖（叶子模块）。
 - 顶层 `pipeline.py` / `cli.py` / `server.py` 串联各模块公开门面。
 
@@ -60,3 +61,23 @@
 - `THERMAL_EXPIRED`：热气流有效窗口已过或衰减系数低于最小保留阈值。
 - `STALE_POLICY_VERSION`：乐观锁版本号过期冲突。
 - `DB_DEGRADED_MEMORY`：持久化数据库路径不可写，降级为内存模式。
+- `DISPATCH_INVALID_REQUEST`：排单请求缺少起飞时刻/席位或载荷类型错误（HTTP 400）。
+- `DISPATCH_ORDER_NOT_FOUND`：按 `order_id`/`request_id` 查无排单（HTTP 404）。
+- `GUST_WARNING_COVERS_LAUNCH`：晚到阵风预警半开区间 `[start, end)` 覆盖排单起飞时刻，场地被立即撤下。
+- `STALE_WARNING_REVISION` / `DUPLICATE_WARNING_REVISION`：同一 `warning_id` 的通报修订号不大于已应用游标，旧/重复通报被抑制，不得恢复已撤场地。
+- `WARNING_NOT_COVERING_LAUNCH`：最新更正的预警窗口不覆盖起飞时刻；既有撤场保持单向生效。
+- `ASPECT_COLLISION_WITH_CONFIRMED_SEAT`：候补与已确认席位风向/方位撞桶或夹角 ≤ `dispatch_collision_angle_deg`（默认 22.5°）。
+- `PROMOTED_WITH_COLLISION_SEPARATED`：撞风向候补经待确认席位重排后在终排中与锁定确认席位不相邻。
+- `PROMOTED_COLLISION_ADJACENT_UNAVOIDABLE`：槽位约束下撞风向候补无法与确认席位隔开（系统已尝试换入无碰撞候补）。
+- `WAITLIST_WARNING_COVERS_LAUNCH` / `WAITLIST_THERMAL_WINDOW_EXPIRED` / `WAITLIST_OUTSIDE_PILOT_ENVELOPE`：候补补位前的预警/热窗/伞翼包线拦截。
+- `WITHDRAWN_SITE_LOCKED`：已被预警撤下的场地禁止以候补身份重新进入当前单。
+
+### 2.1 起飞调度排单契约（`dispatch_orders`）
+
+| 实体 | 关键字段 | 不变式 |
+|---|---|---|
+| `DispatchOrder` | `order_id`、`request_id`（唯一幂等键）、`launch_time_utc`、`target_seats`、`seats`（当前槽位网格）、`original_seats`（发出快照，不可变）、`withdrawn_seats`、`waitlist`、`events` | 同一 `request_id` 重试只返回原单及最新状态，`dispatch_orders` 不新增行；撤场只从 `seats` 移入 `withdrawn_seats`，`original_seats` 永不修改 |
+| `DispatchSeat` | `seat_uid`、`slot`（1..N 网格槽）、`site_id`、`aspect_bucket`、`wind_dir_deg`、`status` | 状态机 `pending`/`promoted` → `confirmed`（锁定）；任意状态可被预警置 `withdrawn`（单向）；`confirmed` 席位的 `slot`/`site_id` 在补位重排中不变 |
+| `WaitlistEntry` | `waitlist_id`、`site_id`、`replenish_score`、`thermal_decay_factor`、`collision_with_confirmed`、`status` | 补位评分 `0.65*score + 0.35*thermal_lift*decay`（权重可配）；选中后转 `promoted` 并生成 `origin=waitlist` 的席位 |
+| `GustWarning` | `warning_id`、`revision`（单调整数）、`site_ids`、区间列表 | 每 `(order_id, warning_id)` 维护 `max_revision` 游标；`revision <= max` 的通报在事务内直接抑制；所有写操作位于 `BEGIN IMMEDIATE` + 进程内 RLock 串行区 |
+| `DispatchEvent` | `seq_id`、`event_type`、`payload`、`created_utc` | 类型含 `ORDER_ISSUED`、`SITE_WITHDRAWN`、`WARNING_RECEIVED`、`WARNING_STALE_SUPPRESSED`、`WARNING_DUPLICATE_SUPPRESSED`、`SEAT_CONFIRMED`、`SEATS_RERANKED`、`REPLENISHED` |

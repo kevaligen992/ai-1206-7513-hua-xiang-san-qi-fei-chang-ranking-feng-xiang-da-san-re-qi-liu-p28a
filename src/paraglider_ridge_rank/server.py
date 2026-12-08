@@ -5,14 +5,17 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
+from paraglider_ridge_rank.dispatch_orders import DispatchNotFoundError, DispatchOrderError
 from paraglider_ridge_rank.pilot_ctx_prep import PilotInputError
 from paraglider_ridge_rank.pipeline import RidgeDispatchPipeline
 from paraglider_ridge_rank.ridge_wal_db import OptimisticLockError, PolicyNotFoundError
 
 RouteHandler = Callable[[RidgeDispatchPipeline, dict[str, Any]], tuple[int, dict[str, Any]]]
+PathRouteHandler = Callable[[RidgeDispatchPipeline, dict[str, Any], dict[str, str]], tuple[int, dict[str, Any]]]
 
 
 def _ok_envelope(data: Any) -> dict[str, Any]:
@@ -41,8 +44,19 @@ def _handle_healthz(pipe: RidgeDispatchPipeline, _body: dict[str, Any]) -> tuple
     )
 
 
+def _pattern_display(pattern: re.Pattern[str]) -> str:
+    """Render a path-param regex as a readable ``/api/.../{order_id}`` template."""
+    text = pattern.pattern
+    text = re.sub(r"\(\?P<(\w+)>\[\^/\]\+\)", r"{\1}", text)
+    return text.strip("^$")
+
+
 def _handle_routes(pipe: RidgeDispatchPipeline, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     routes = [{"method": method, "path": path} for (method, path) in sorted(ROUTE_TABLE)]
+    for methods, pattern, _handler in ROUTE_PATTERNS:
+        for method in sorted(methods):
+            routes.append({"method": method, "path": _pattern_display(pattern)})
+    routes.sort(key=lambda item: (item["path"], item["method"]))
     return HTTPStatus.OK, _ok_envelope({"routes": routes})
 
 
@@ -212,6 +226,64 @@ def _handle_pipeline_rerank(pipe: RidgeDispatchPipeline, body: dict[str, Any]) -
     return HTTPStatus.OK, _ok_envelope(res)
 
 
+# ---------------------------------------------------------------------------
+# Takeoff dispatch order interface (排单 / 晚到阵风预警 / 热流补位)
+# ---------------------------------------------------------------------------
+
+def _handle_dispatch_order_issue(pipe: RidgeDispatchPipeline, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    if not isinstance(body, dict):
+        raise ValueError("dispatch request body must be a JSON object")
+    data = pipe.issue_dispatch_order(body)
+    return HTTPStatus.OK, _ok_envelope(data)
+
+
+def _handle_dispatch_order_list(pipe: RidgeDispatchPipeline, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    request_id = body.get("request_id") or body.get("dispatch_request_id")
+    order_id = body.get("order_id")
+    if request_id or order_id:
+        order = pipe.get_dispatch_order(order_id=str(order_id) if order_id else None, request_id=str(request_id) if request_id else None)
+        return HTTPStatus.OK, _ok_envelope({"orders": [order], "order": order})
+    orders = pipe.list_dispatch_orders()
+    return HTTPStatus.OK, _ok_envelope({"orders": orders, "count": len(orders)})
+
+
+def _handle_dispatch_order_get(
+    pipe: RidgeDispatchPipeline,
+    _body: dict[str, Any],
+    params: dict[str, str],
+) -> tuple[int, dict[str, Any]]:
+    if "request_id" in params:
+        order = pipe.get_dispatch_order(request_id=params["request_id"])
+    else:
+        order = pipe.get_dispatch_order(order_id=params["order_id"])
+    return HTTPStatus.OK, _ok_envelope({"order": order})
+
+
+def _handle_dispatch_warnings(pipe: RidgeDispatchPipeline, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    if not isinstance(body, dict):
+        raise ValueError("warning ingest body must be a JSON object")
+    data = pipe.ingest_dispatch_warnings(body)
+    return HTTPStatus.OK, _ok_envelope(data)
+
+
+def _handle_dispatch_replenish(
+    pipe: RidgeDispatchPipeline,
+    body: dict[str, Any],
+    params: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    data = pipe.replenish_dispatch_order(body, path_params=params or {})
+    return HTTPStatus.OK, _ok_envelope(data)
+
+
+def _handle_dispatch_confirm(
+    pipe: RidgeDispatchPipeline,
+    body: dict[str, Any],
+    params: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    data = pipe.confirm_dispatch_seats(body, path_params=params or {})
+    return HTTPStatus.OK, _ok_envelope({"order": data})
+
+
 ROUTE_TABLE: dict[tuple[str, str], RouteHandler] = {
     ("GET", "/healthz"): _handle_healthz,
     ("GET", "/routes"): _handle_routes,
@@ -229,7 +301,75 @@ ROUTE_TABLE: dict[tuple[str, str], RouteHandler] = {
     ("POST", "/api/journal/export"): _handle_journal_export,
     ("POST", "/api/eval/metrics"): _handle_eval_metrics,
     ("POST", "/api/pipeline/rerank"): _handle_pipeline_rerank,
+    # Takeoff dispatch order lifecycle.
+    ("POST", "/api/dispatch/orders"): _handle_dispatch_order_issue,
+    ("POST", "/api/dispatch/order"): _handle_dispatch_order_issue,
+    ("GET", "/api/dispatch/order"): _handle_dispatch_order_list,
+    ("POST", "/api/dispatch/create"): _handle_dispatch_order_issue,
+    ("POST", "/api/dispatch/create-order"): _handle_dispatch_order_issue,
+    ("POST", "/api/dispatch/issue"): _handle_dispatch_order_issue,
+    ("POST", "/api/dispatch/retry"): _handle_dispatch_order_issue,
+    ("GET", "/api/dispatch/orders"): _handle_dispatch_order_list,
+    ("POST", "/api/dispatch/warnings"): _handle_dispatch_warnings,
+    ("POST", "/api/dispatch/warning"): _handle_dispatch_warnings,
+    ("POST", "/api/dispatch/alerts"): _handle_dispatch_warnings,
+    ("POST", "/api/dispatch/withdraw"): _handle_dispatch_warnings,
+    ("POST", "/api/dispatch/warning-ingest"): _handle_dispatch_warnings,
+    ("POST", "/api/dispatch/ingest-warning"): _handle_dispatch_warnings,
+    ("POST", "/api/dispatch/warning/ingest"): _handle_dispatch_warnings,
+    ("POST", "/api/dispatch/replenish"): _handle_dispatch_replenish,
+    ("POST", "/api/dispatch/backfill"): _handle_dispatch_replenish,
+    ("POST", "/api/dispatch/fill"): _handle_dispatch_replenish,
+    ("POST", "/api/dispatch/backfill-order"): _handle_dispatch_replenish,
+    ("POST", "/api/dispatch/replenish-order"): _handle_dispatch_replenish,
+    ("POST", "/api/dispatch/confirm"): _handle_dispatch_confirm,
 }
+
+
+# Path-parameter routes (matched after the exact table).  More specific
+# patterns must precede the generic single-segment order pattern.
+ROUTE_PATTERNS: list[tuple[set[str], re.Pattern[str], PathRouteHandler]] = [
+    (
+        {"GET"},
+        re.compile(r"^/api/dispatch/orders/by-request/(?P<request_id>[^/]+)$"),
+        _handle_dispatch_order_get,
+    ),
+    (
+        {"GET"},
+        re.compile(r"^/api/dispatch/order/(?P<order_id>[^/]+)$"),
+        _handle_dispatch_order_get,
+    ),
+    (
+        {"GET"},
+        re.compile(r"^/api/dispatch/orders/(?P<order_id>[^/]+)/events$"),
+        lambda pipe, _body, params: (
+            HTTPStatus.OK,
+            _ok_envelope(
+                {"events": [e.to_dict() for e in pipe.dispatch_service.list_events(params["order_id"])]}
+            ),
+        ),
+    ),
+    (
+        {"POST"},
+        re.compile(r"^/api/dispatch/orders/(?P<order_id>[^/]+)/replenish$"),
+        _handle_dispatch_replenish,
+    ),
+    (
+        {"POST"},
+        re.compile(r"^/api/dispatch/orders/(?P<order_id>[^/]+)/backfill$"),
+        _handle_dispatch_replenish,
+    ),
+    (
+        {"POST"},
+        re.compile(r"^/api/dispatch/orders/(?P<order_id>[^/]+)/confirm$"),
+        _handle_dispatch_confirm,
+    ),
+    (
+        {"GET"},
+        re.compile(r"^/api/dispatch/orders/(?P<order_id>[^/]+)$"),
+        _handle_dispatch_order_get,
+    ),
+]
 
 
 class RidgeRequestHandler(BaseHTTPRequestHandler):
@@ -268,16 +408,41 @@ class RidgeRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON request body must be an object")
         return data
 
-    def _dispatch(self, method: str) -> None:
-        path = urlparse(self.path).path
+    def _resolve_route(
+        self, method: str, path: str
+    ) -> tuple[RouteHandler | PathRouteHandler | None, dict[str, str]]:
         handler = ROUTE_TABLE.get((method, path))
+        if handler is not None:
+            return handler, {}
+        for methods, pattern, pattern_handler in ROUTE_PATTERNS:
+            if method not in methods:
+                continue
+            match = pattern.fullmatch(path)
+            if match is not None:
+                return pattern_handler, match.groupdict()
+        return None, {}
+
+    def _dispatch(self, method: str) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        handler, path_params = self._resolve_route(method, path)
         if handler is None:
             self._send_json(HTTPStatus.NOT_FOUND, _err_envelope("ROUTE_NOT_FOUND", f"no route for {method} {path}"))
             return
         try:
-            body = self._read_json_body() if method == "POST" else {}
-            status_code, payload = handler(self.pipeline, body)
+            if method == "POST":
+                body = self._read_json_body()
+            else:
+                body = dict(parse_qsl(parsed.query, keep_blank_values=True))
+            if path_params:
+                status_code, payload = handler(self.pipeline, body, path_params)  # type: ignore[call-arg]
+            else:
+                status_code, payload = handler(self.pipeline, body)  # type: ignore[call-arg]
             self._send_json(status_code, payload)
+        except DispatchNotFoundError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, _err_envelope(exc.reason_code, str(exc)))
+        except DispatchOrderError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, _err_envelope(exc.reason_code, str(exc)))
         except OptimisticLockError as exc:
             self._send_json(HTTPStatus.CONFLICT, _err_envelope(exc.reason_code, str(exc)))
         except PolicyNotFoundError as exc:
